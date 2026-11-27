@@ -1,0 +1,127 @@
+name: Build CodecInjector ColorOS 17 (RMX5200 / GT8 Pro)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-Apply ColorOS 17 Overlay Zip (1-File Mobile Upload Mode)
+        run: |
+          if [ -f "CodecInjector-ColorOS17-GT8Pro-overlay.zip" ]; then
+            echo "[*] Found CodecInjector-ColorOS17-GT8Pro-overlay.zip -> overlaying ColorOS 17 adaptations..."
+            unzip -o CodecInjector-ColorOS17-GT8Pro-overlay.zip -x ".github/*" -d .
+          else
+            echo "[*] No overlay zip in repo root; building directly from committed files."
+          fi
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install Android SDK 37.0, NDK & CMake (Channel 3 + Auto-Match)
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SM" --licenses --channel=3 >/dev/null 2>&1 || true
+
+          echo "[*] Pre-installed platforms:"
+          ls -1 "$SDK/platforms" 2>/dev/null || true
+
+          "$SM" --list --channel=3 > /tmp/sdk_list.txt 2>&1 || true
+
+          # Android 17 (API 37) is published as platforms;android-37.0 (not android-37)
+          PLAT=""
+          if [ -d "$SDK/platforms/android-37.0" ]; then
+            PLAT="platforms;android-37.0"
+          elif grep -qE '(^|[[:space:]])platforms;android-37\.0([[:space:]]|\|)' /tmp/sdk_list.txt; then
+            PLAT="platforms;android-37.0"
+          else
+            PLAT=$(grep -oE 'platforms;android-37(\.[0-9]+)?' /tmp/sdk_list.txt | sort -V | head -n1 || true)
+          fi
+          if [ -z "$PLAT" ]; then
+            echo "::error::Could not locate any platforms;android-37* package!"
+            grep -E 'platforms;android-3' /tmp/sdk_list.txt | head -n 30 || true
+            exit 1
+          fi
+
+          BT=$(grep -oE 'build-tools;37\.[0-9]+\.[0-9]+(-rc[0-9]+)?' /tmp/sdk_list.txt | sort -V | tail -n1 || true)
+          [ -z "$BT" ] && BT=$(grep -oE 'build-tools;36\.[0-9]+\.[0-9]+' /tmp/sdk_list.txt | sort -V | tail -n1 || true)
+
+          NDK_REQ="ndk;30.0.16138531"
+          if [ ! -d "$SDK/ndk/30.0.16138531" ] && ! grep -q "ndk;30.0.16138531" /tmp/sdk_list.txt; then
+            NDK_ALT=$(grep -oE 'ndk;[0-9]+\.[0-9]+\.[0-9]+' /tmp/sdk_list.txt | sort -V | tail -n1 || true)
+            [ -n "$NDK_ALT" ] && NDK_REQ="$NDK_ALT"
+          fi
+
+          CMAKE_REQ="cmake;4.1.2"
+          if [ ! -d "$SDK/cmake/4.1.2" ] && ! grep -q "cmake;4.1.2" /tmp/sdk_list.txt; then
+            CMAKE_ALT=$(grep -oE 'cmake;[0-9]+\.[0-9]+\.[0-9]+' /tmp/sdk_list.txt | sort -V | tail -n1 || true)
+            [ -n "$CMAKE_ALT" ] && CMAKE_REQ="$CMAKE_ALT"
+          fi
+
+          PKGS=("$PLAT")
+          [ -n "$BT" ] && PKGS+=("$BT")
+          PKGS+=("$NDK_REQ" "$CMAKE_REQ")
+
+          echo "[*] Installing SDK packages: ${PKGS[*]}"
+          yes | "$SM" --channel=3 "${PKGS[@]}"
+
+          NDK_VER="${NDK_REQ#ndk;}"
+          CMAKE_VER="${CMAKE_REQ#cmake;}"
+          sed -i "s/ndkVersion \"[^\"]*\"/ndkVersion \"$NDK_VER\"/" app/build.gradle
+          sed -i "s/version \"4\.1\.2\"/version \"$CMAKE_VER\"/" app/build.gradle
+          grep -E "compileSdk|ndkVersion|cmake" app/build.gradle
+          ls -1 "$SDK/platforms" "$SDK/ndk" "$SDK/cmake" 2>/dev/null || true
+
+      - name: Run C++ Host Unit Tests (Core + Open SSC + AAC-ELD)
+        run: |
+          chmod +x scripts/host-tests.sh gradlew
+          ./scripts/host-tests.sh
+
+      - name: Prepare Release Keystore
+        env:
+          SIGNING_KEY_B64: ${{ secrets.SIGNING_KEY_B64 }}
+        run: |
+          if [ -n "$SIGNING_KEY_B64" ]; then
+            echo "$SIGNING_KEY_B64" | base64 -d > release.jks
+            echo "[*] Using persistent signing keystore from GitHub Secrets"
+          else
+            keytool -genkeypair -v -keystore release.jks \
+              -storepass android -keypass android -alias codecinjector \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=CodecInjector,OU=ColorOS17,O=RMX5200,L=CN,ST=CN,C=CN"
+            cat << 'EOF' > keystore.properties
+          storeFile=release.jks
+          storePassword=android
+          keyAlias=codecinjector
+          keyPassword=android
+          EOF
+            echo "[*] Generated fallback signing keystore"
+          fi
+
+      - name: Build Release APK
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/CodecInjector-ColorOS17-RMX5200-v1.0.5.apk
+          ls -lh dist/CodecInjector-ColorOS17-RMX5200-v1.0.5.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodecInjector-ColorOS17-RMX5200-v1.0.5
+          path: dist/CodecInjector-ColorOS17-RMX5200-v1.0.5.apk
