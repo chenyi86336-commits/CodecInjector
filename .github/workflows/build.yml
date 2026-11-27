@@ -33,54 +33,61 @@ jobs:
           SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SM" --licenses --channel=3 >/dev/null 2>&1 || true
 
-          echo "[*] Pre-installed platforms:"
-          ls -1 "$SDK/platforms" 2>/dev/null || true
-
           "$SM" --list --channel=3 > /tmp/sdk_list.txt 2>&1 || true
 
-          # Android 17 (API 37) is published as platforms;android-37.0 (not android-37)
-          PLAT=""
-          if [ -d "$SDK/platforms/android-37.0" ]; then
-            PLAT="platforms;android-37.0"
-          elif grep -qE '(^|[[:space:]])platforms;android-37\.0([[:space:]]|\|)' /tmp/sdk_list.txt; then
-            PLAT="platforms;android-37.0"
-          else
+          PKGS=()
+
+          # 1) Platform: Android 17 (API 37 -> platforms;android-37.0)
+          if [ ! -d "$SDK/platforms/android-37.0" ]; then
             PLAT=$(grep -oE 'platforms;android-37(\.[0-9]+)?' /tmp/sdk_list.txt | sort -V | head -n1 || true)
-          fi
-          if [ -z "$PLAT" ]; then
-            echo "::error::Could not locate any platforms;android-37* package!"
-            grep -E 'platforms;android-3' /tmp/sdk_list.txt | head -n 30 || true
-            exit 1
+            [ -z "$PLAT" ] && PLAT="platforms;android-37.0"
+            PKGS+=("$PLAT")
           fi
 
-          BT=$(grep -oE 'build-tools;37\.[0-9]+\.[0-9]+(-rc[0-9]+)?' /tmp/sdk_list.txt | sort -V | tail -n1 || true)
-          [ -z "$BT" ] && BT=$(grep -oE 'build-tools;36\.[0-9]+\.[0-9]+' /tmp/sdk_list.txt | sort -V | tail -n1 || true)
+          # 2) Build-tools: prefer stable 37.x.y before any -rc
+          BT_STABLE=$(grep -oE 'build-tools;37\.[0-9]+\.[0-9]+([[:space:]]|\|)' /tmp/sdk_list.txt | sed 's/[[:space:]|]*$//' | sort -V | tail -n1 || true)
+          if [ -n "$BT_STABLE" ]; then
+            BT="$BT_STABLE"
+          else
+            BT=$(grep -oE 'build-tools;37\.[0-9]+\.[0-9]+-rc[0-9]+' /tmp/sdk_list.txt | sort -V | tail -n1 || true)
+          fi
+          if [ -n "$BT" ] && [ ! -d "$SDK/build-tools/${BT#build-tools;}" ]; then
+            PKGS+=("$BT")
+          fi
 
+          # 3) NDK: prefer exact 30.0.16138531, fallback to latest available
           NDK_REQ="ndk;30.0.16138531"
-          if [ ! -d "$SDK/ndk/30.0.16138531" ] && ! grep -q "ndk;30.0.16138531" /tmp/sdk_list.txt; then
-            NDK_ALT=$(grep -oE 'ndk;[0-9]+\.[0-9]+\.[0-9]+' /tmp/sdk_list.txt | sort -V | tail -n1 || true)
-            [ -n "$NDK_ALT" ] && NDK_REQ="$NDK_ALT"
+          if [ ! -d "$SDK/ndk/30.0.16138531" ]; then
+            if ! grep -q "ndk;30.0.16138531" /tmp/sdk_list.txt; then
+              NDK_ALT=$(grep -oE 'ndk;[0-9]+\.[0-9]+\.[0-9]+' /tmp/sdk_list.txt | sort -V | tail -n1 || true)
+              [ -n "$NDK_ALT" ] && NDK_REQ="$NDK_ALT"
+            fi
+            [ ! -d "$SDK/ndk/${NDK_REQ#ndk;}" ] && PKGS+=("$NDK_REQ")
           fi
 
+          # 4) CMake: prefer exact 4.1.2, fallback to latest available
           CMAKE_REQ="cmake;4.1.2"
-          if [ ! -d "$SDK/cmake/4.1.2" ] && ! grep -q "cmake;4.1.2" /tmp/sdk_list.txt; then
-            CMAKE_ALT=$(grep -oE 'cmake;[0-9]+\.[0-9]+\.[0-9]+' /tmp/sdk_list.txt | sort -V | tail -n1 || true)
-            [ -n "$CMAKE_ALT" ] && CMAKE_REQ="$CMAKE_ALT"
+          if [ ! -d "$SDK/cmake/4.1.2" ]; then
+            if ! grep -q "cmake;4.1.2" /tmp/sdk_list.txt; then
+              CMAKE_ALT=$(grep -oE 'cmake;[0-9]+\.[0-9]+\.[0-9]+' /tmp/sdk_list.txt | sort -V | tail -n1 || true)
+              [ -n "$CMAKE_ALT" ] && CMAKE_REQ="$CMAKE_ALT"
+            fi
+            [ ! -d "$SDK/cmake/${CMAKE_REQ#cmake;}" ] && PKGS+=("$CMAKE_REQ")
           fi
 
-          PKGS=("$PLAT")
-          [ -n "$BT" ] && PKGS+=("$BT")
-          PKGS+=("$NDK_REQ" "$CMAKE_REQ")
-
-          echo "[*] Installing SDK packages: ${PKGS[*]}"
-          yes | "$SM" --channel=3 "${PKGS[@]}"
+          if [ "${#PKGS[@]}" -gt 0 ]; then
+            echo "[*] Installing missing SDK packages: ${PKGS[*]}"
+            yes | "$SM" --channel=3 "${PKGS[@]}" || true
+          else
+            echo "[*] All required SDK/NDK/CMake packages already pre-installed!"
+          fi
 
           NDK_VER="${NDK_REQ#ndk;}"
           CMAKE_VER="${CMAKE_REQ#cmake;}"
           sed -i "s/ndkVersion \"[^\"]*\"/ndkVersion \"$NDK_VER\"/" app/build.gradle
           sed -i "s/version \"4\.1\.2\"/version \"$CMAKE_VER\"/" app/build.gradle
           grep -E "compileSdk|ndkVersion|cmake" app/build.gradle
-          ls -1 "$SDK/platforms" "$SDK/ndk" "$SDK/cmake" 2>/dev/null || true
+          ls -1 "$SDK/platforms" "$SDK/build-tools" "$SDK/ndk" "$SDK/cmake" 2>/dev/null || true
 
       - name: Run C++ Host Unit Tests (Core + Open SSC + AAC-ELD)
         run: |
@@ -117,7 +124,9 @@ jobs:
         run: |
           ./gradlew :app:assembleRelease --no-daemon --stacktrace
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/CodecInjector-ColorOS17-RMX5200-v1.0.5.apk
+          APK="app/build/outputs/apk/release/app-release.apk"
+          [ ! -f "$APK" ] && APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
+          cp "$APK" dist/CodecInjector-ColorOS17-RMX5200-v1.0.5.apk
           ls -lh dist/CodecInjector-ColorOS17-RMX5200-v1.0.5.apk
 
       - name: Upload APK Artifact
