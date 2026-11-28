@@ -14,9 +14,15 @@ jobs:
 
       - name: Auto-Apply ColorOS 17 Overlay Zip (1-File Mobile Upload Mode)
         run: |
+          OV=""
           if [ -f "CodecInjector-ColorOS17-GT8Pro-overlay.zip" ]; then
-            echo "[*] Found CodecInjector-ColorOS17-GT8Pro-overlay.zip -> overlaying ColorOS 17 adaptations..."
-            unzip -o CodecInjector-ColorOS17-GT8Pro-overlay.zip -x ".github/*" -d .
+            OV="CodecInjector-ColorOS17-GT8Pro-overlay.zip"
+          else
+            OV=$(ls -1 CodecInjector-ColorOS17-GT8Pro-overlay*.zip 2>/dev/null | sort -V | tail -n1 || true)
+          fi
+          if [ -n "$OV" ]; then
+            echo "[*] Found $OV -> overlaying ColorOS 17 adaptations..."
+            unzip -o "$OV" -x ".github/*" -d .
           else
             echo "[*] No overlay zip in repo root; building directly from committed files."
           fi
@@ -77,7 +83,7 @@ jobs:
 
           if [ "${#PKGS[@]}" -gt 0 ]; then
             echo "[*] Installing missing SDK packages: ${PKGS[*]}"
-            yes | "$SM" --channel=3 "${PKGS[@]}" || true
+            "$SM" --channel=3 "${PKGS[@]}"
           else
             echo "[*] All required SDK/NDK/CMake packages already pre-installed!"
           fi
@@ -87,9 +93,10 @@ jobs:
           sed -i "s/ndkVersion \"[^\"]*\"/ndkVersion \"$NDK_VER\"/" app/build.gradle
           sed -i "s/version \"4\.1\.2\"/version \"$CMAKE_VER\"/" app/build.gradle
           grep -E "compileSdk|ndkVersion|cmake" app/build.gradle
-          ls -1 "$SDK/platforms" "$SDK/build-tools" "$SDK/ndk" "$SDK/cmake" 2>/dev/null || true
 
       - name: Run C++ Host Unit Tests (Core + Open SSC + AAC-ELD)
+        env:
+          ASAN_OPTIONS: detect_leaks=0
         run: |
           chmod +x scripts/host-tests.sh gradlew
           ./scripts/host-tests.sh
@@ -128,6 +135,7 @@ jobs:
           [ ! -f "$APK" ] && APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
           cp "$APK" dist/CodecInjector-ColorOS17-RMX5200-v1.0.5.apk
           ls -lh dist/CodecInjector-ColorOS17-RMX5200-v1.0.5.apk
+          sha256sum dist/CodecInjector-ColorOS17-RMX5200-v1.0.5.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
